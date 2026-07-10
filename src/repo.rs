@@ -12,13 +12,17 @@
 //!    `op restore` can jump to any past state — nothing is ever lost.
 
 use crate::merge;
-use crate::object::{ChangeId, Commit, ObjectId, Tree, TreeValue};
-use crate::store::Store;
+use crate::object::{ChangeId, Commit, ObjectId, RepoPath, Tree, TreeValue};
+use crate::store::{Store, atomic_write};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SYMLINK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The mutable state of a repository at a point in time. Everything else
 /// (commits, trees, blobs) is immutable and reachable from here.
@@ -44,6 +48,33 @@ pub struct Repo {
     pub root: PathBuf,
     pub nova_dir: PathBuf,
     pub store: Store,
+    _lock: RepoLock,
+}
+
+const FORMAT_VERSION: &str = "1\n";
+
+struct RepoLock {
+    file: File,
+}
+
+impl RepoLock {
+    fn acquire(nova_dir: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(nova_dir.join("lock"))
+            .context("opening repository lock")?;
+        file.lock().context("locking repository")?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl Repo {
@@ -55,10 +86,17 @@ impl Repo {
         loop {
             let candidate = dir.join(Self::DIR);
             if candidate.is_dir() {
+                let version = fs::read_to_string(candidate.join("format"))
+                    .context("reading repository format")?;
+                if version != FORMAT_VERSION {
+                    bail!("unsupported nova repository format {:?}", version.trim());
+                }
+                let lock = RepoLock::acquire(&candidate)?;
                 return Ok(Repo {
                     root: dir.to_path_buf(),
                     store: Store::new(&candidate),
                     nova_dir: candidate,
+                    _lock: lock,
                 });
             }
             match dir.parent() {
@@ -78,11 +116,13 @@ impl Repo {
             bail!("a nova repository already exists at {}", nova_dir.display());
         }
         fs::create_dir_all(&nova_dir)?;
+        atomic_write(&nova_dir.join("format"), FORMAT_VERSION.as_bytes())?;
         fs::create_dir_all(nova_dir.join("store").join("ops"))?;
         let repo = Repo {
             root: dir.to_path_buf(),
             store: Store::new(&nova_dir),
             nova_dir,
+            _lock: RepoLock::acquire(&dir.join(Self::DIR))?,
         };
         repo.store.init()?;
 
@@ -149,6 +189,23 @@ impl Repo {
         self.store.put_commit(&commit)
     }
 
+    pub fn rewrite_commit(
+        &self,
+        original: &Commit,
+        parents: Vec<ObjectId>,
+        tree: ObjectId,
+        message: &str,
+    ) -> Result<ObjectId> {
+        self.store.put_commit(&Commit {
+            change_id: original.change_id,
+            parents,
+            tree,
+            message: message.to_string(),
+            author: original.author.clone(),
+            timestamp: original.timestamp,
+        })
+    }
+
     // ---- operation log ----------------------------------------------------
 
     fn op_head_path(&self) -> PathBuf {
@@ -168,14 +225,17 @@ impl Repo {
     pub fn get_operation(&self, id: ObjectId) -> Result<Operation> {
         let bytes = fs::read(self.ops_dir().join(id.to_hex()))
             .with_context(|| format!("reading operation {}", id.short()))?;
+        if ObjectId::from_content(&bytes) != id {
+            bail!("operation {} failed integrity check", id.short());
+        }
         postcard::from_bytes(&bytes).context("decoding operation")
     }
 
     fn write_operation(&self, op: &Operation) -> Result<ObjectId> {
         let bytes = postcard::to_stdvec(op)?;
         let id = ObjectId::from_content(&bytes);
-        fs::write(self.ops_dir().join(id.to_hex()), &bytes)?;
-        fs::write(self.op_head_path(), id.to_hex())?;
+        atomic_write(&self.ops_dir().join(id.to_hex()), &bytes)?;
+        atomic_write(&self.op_head_path(), id.to_hex().as_bytes())?;
         Ok(id)
     }
 
@@ -235,31 +295,64 @@ impl Repo {
             .build();
         for entry in walker {
             let entry = entry?;
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let file_type = entry.file_type();
+            if !file_type
+                .map(|t| t.is_file() || t.is_symlink())
+                .unwrap_or(false)
+            {
                 continue;
             }
             let path = entry.path();
-            let rel = path
-                .strip_prefix(&self.root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let content = fs::read(path)?;
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            let rel = RepoPath::from_relative_path(relative)?;
 
-            // Preserve an unresolved conflict if its markers are still on disk.
-            // (If the markers are gone, the user resolved it; fall through.)
-            if let Some(TreeValue::Conflict(cid)) = old_tree.entries.get(&rel)
-                && merge::looks_conflicted(&content)
-            {
-                tree.entries.insert(rel, TreeValue::Conflict(*cid));
+            if let Some(value) = self.scan_path(path, old_tree.entries.get(&rel))? {
+                tree.entries.insert(rel, value);
+            }
+        }
+
+        // Ignore rules affect discovery, not paths already tracked in the tree.
+        for (path, old_value) in &old_tree.entries {
+            if tree.entries.contains_key(path) {
                 continue;
             }
-
-            let executable = is_executable(path);
-            let id = self.store.put_blob(content)?;
-            tree.entries.insert(rel, TreeValue::File { id, executable });
+            let full = self.root.join(path.to_path_buf());
+            if let Some(value) = self.scan_path(&full, Some(old_value))? {
+                tree.entries.insert(path.clone(), value);
+            }
         }
         Ok(tree)
+    }
+
+    fn scan_path(&self, path: &Path, old_value: Option<&TreeValue>) -> Result<Option<TreeValue>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(path)?;
+            #[cfg(unix)]
+            let target = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let target = target.to_string_lossy().as_bytes().to_vec();
+            return Ok(Some(TreeValue::Symlink { target }));
+        }
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        let content = fs::read(path)?;
+        if let Some(TreeValue::Conflict(cid)) = old_value
+            && merge::looks_conflicted(&content)
+        {
+            return Ok(Some(TreeValue::Conflict(*cid)));
+        }
+        let executable = is_executable(path);
+        let id = self.store.put_blob(content)?;
+        Ok(Some(TreeValue::File { id, executable }))
     }
 
     // ---- working-copy materialization ------------------------------------
@@ -268,27 +361,64 @@ impl Repo {
     /// rendering conflicts as diff3 markers, and deleting files that are no
     /// longer present.
     pub fn checkout(&self, from: &Tree, to: &Tree) -> Result<()> {
-        for path in from.entries.keys() {
-            if !to.entries.contains_key(path) {
-                let _ = fs::remove_file(self.root.join(path));
+        for path in from.entries.keys().chain(to.entries.keys()) {
+            path.validate()?;
+        }
+
+        // Refuse to overwrite filesystem entries that were not represented by
+        // the source tree (most commonly ignored files).
+        for path in to.entries.keys() {
+            if from.entries.get(path) == to.entries.get(path) {
+                continue;
+            }
+            let full = self.root.join(path.to_path_buf());
+            if fs::symlink_metadata(&full).is_ok() && !source_tree_covers(from, path) {
+                bail!("refusing to overwrite untracked path '{path}'");
+            }
+            reject_untracked_parent_obstructions(&self.root, from, &full)?;
+        }
+
+        for path in from.entries.keys().chain(to.entries.keys()) {
+            if let Some(parent) = self.root.join(path.to_path_buf()).parent() {
+                remove_symlink_ancestors(&self.root, parent)?;
             }
         }
+
+        for path in from.entries.keys() {
+            if !to.entries.contains_key(path) {
+                let full = self.root.join(path.to_path_buf());
+                if fs::symlink_metadata(&full).is_ok() {
+                    fs::remove_file(&full)
+                        .with_context(|| format!("removing tracked path '{path}'"))?;
+                }
+            }
+        }
+        remove_empty_parent_dirs(&self.root, from, to)?;
+
         for (path, value) in &to.entries {
             if from.entries.get(path) == Some(value) {
                 continue; // unchanged on disk already
             }
-            let full = self.root.join(path);
+            let full = self.root.join(path.to_path_buf());
             if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent)?;
+                prepare_parent_dirs(&self.root, parent)?;
             }
-            let bytes = match value {
-                TreeValue::File { id, .. } => self.store.get_blob(*id)?,
+            if fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+                fs::remove_dir_all(&full)?;
+            }
+            match value {
+                TreeValue::File { id, executable } => {
+                    let bytes = self.store.get_blob(*id)?;
+                    atomic_write(&full, &bytes)?;
+                    set_executable(&full, *executable)?;
+                }
+                TreeValue::Symlink { target } => write_symlink_atomically(&full, target)?,
                 TreeValue::Conflict(cid) => {
                     let conflict = self.store.get_conflict(*cid)?;
-                    merge::render_conflict(&self.store, &conflict)?
+                    let bytes = merge::render_conflict(&self.store, &conflict)?;
+                    atomic_write(&full, &bytes)?;
                 }
-            };
-            fs::write(&full, bytes)?;
+            }
         }
         Ok(())
     }
@@ -313,6 +443,121 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path, executable: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    let mode = permissions.mode();
+    permissions.set_mode(if executable {
+        mode | 0o111
+    } else {
+        mode & !0o111
+    });
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
+    Ok(())
+}
+
+fn prepare_parent_dirs(root: &Path, parent: &Path) -> Result<()> {
+    let relative = parent
+        .strip_prefix(root)
+        .context("checkout path escaped repository")?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if let Ok(metadata) = fs::symlink_metadata(&current)
+            && !metadata.is_dir()
+        {
+            fs::remove_file(&current)?;
+        }
+        fs::create_dir_all(&current)?;
+    }
+    Ok(())
+}
+
+fn remove_symlink_ancestors(root: &Path, parent: &Path) -> Result<()> {
+    let relative = parent
+        .strip_prefix(root)
+        .context("checkout path escaped repository")?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            fs::remove_file(&current)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn reject_untracked_parent_obstructions(root: &Path, from: &Tree, full: &Path) -> Result<()> {
+    let relative = full
+        .strip_prefix(root)
+        .context("checkout path escaped repository")?;
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component);
+        if let Ok(metadata) = fs::symlink_metadata(&current)
+            && !metadata.is_dir()
+        {
+            let relative = current.strip_prefix(root)?;
+            let path = RepoPath::from_relative_path(relative)?;
+            if !source_tree_covers(from, &path) {
+                bail!("refusing to replace untracked parent path '{path}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn source_tree_covers(tree: &Tree, path: &RepoPath) -> bool {
+    let path = path.to_path_buf();
+    tree.entries
+        .keys()
+        .any(|candidate| candidate.to_path_buf().starts_with(&path))
+}
+
+fn remove_empty_parent_dirs(root: &Path, from: &Tree, to: &Tree) -> Result<()> {
+    let mut parents: Vec<PathBuf> = from
+        .entries
+        .keys()
+        .filter(|path| !to.entries.contains_key(*path))
+        .filter_map(|path| path.to_path_buf().parent().map(Path::to_path_buf))
+        .collect();
+    parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    parents.dedup();
+    for parent in parents {
+        let full = root.join(parent);
+        if full != root {
+            let _ = fs::remove_dir(&full);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_symlink_atomically(path: &Path, target: &[u8]) -> Result<()> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+    let parent = path.parent().context("symlink has no parent")?;
+    let nonce = SYMLINK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".nova-symlink-tmp-{}-{nonce}", std::process::id()));
+    symlink(PathBuf::from(OsString::from_vec(target.to_vec())), &tmp)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_symlink_atomically(_path: &Path, _target: &[u8]) -> Result<()> {
+    bail!("symbolic-link checkout is not supported on this platform")
 }
 
 #[cfg(not(unix))]

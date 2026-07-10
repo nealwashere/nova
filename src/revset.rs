@@ -35,6 +35,20 @@ pub fn reachable(repo: &Repo, view: &View) -> Result<Vec<(ObjectId, Commit)>> {
     Ok(out)
 }
 
+pub fn is_ancestor(repo: &Repo, ancestor: ObjectId, descendant: ObjectId) -> Result<bool> {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([descendant]);
+    while let Some(id) = queue.pop_front() {
+        if id == ancestor {
+            return Ok(true);
+        }
+        if seen.insert(id) {
+            queue.extend(repo.store.get_commit(id)?.parents);
+        }
+    }
+    Ok(false)
+}
+
 pub fn resolve(repo: &Repo, view: &View, spec: &str) -> Result<ObjectId> {
     let spec = spec.trim();
     if spec.is_empty() {

@@ -7,7 +7,12 @@
 use crate::object::{Commit, Conflict, Object, ObjectId, Tree};
 use anyhow::{Context, Result, anyhow};
 use std::fs;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct Store {
     objects_dir: PathBuf,
@@ -36,7 +41,8 @@ impl Store {
         let id = ObjectId::from_content(&bytes);
         let path = self.path_for(id);
         if !path.exists() {
-            fs::write(&path, &bytes).with_context(|| format!("writing object {}", id.short()))?;
+            atomic_write(&path, &bytes)
+                .with_context(|| format!("writing object {}", id.short()))?;
         }
         Ok(id)
     }
@@ -44,6 +50,9 @@ impl Store {
     pub fn get(&self, id: ObjectId) -> Result<Object> {
         let bytes = fs::read(self.path_for(id))
             .with_context(|| format!("reading object {}", id.short()))?;
+        if ObjectId::from_content(&bytes) != id {
+            return Err(anyhow!("object {} failed integrity check", id.short()));
+        }
         postcard::from_bytes(&bytes).with_context(|| format!("decoding object {}", id.short()))
     }
 
@@ -91,5 +100,52 @@ impl Store {
             Object::Conflict(c) => Ok(c),
             _ => Err(anyhow!("object {} is not a conflict", id.short())),
         }
+    }
+}
+
+/// Durably replace a small repository file without exposing partial contents.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?
+        .to_string_lossy();
+    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        OpenOptions::new().read(true).open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rejects_content_stored_under_the_wrong_hash() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        store.init().unwrap();
+        let id = store.put_blob(b"original".to_vec()).unwrap();
+        let replacement = postcard::to_stdvec(&Object::Blob(b"replacement".to_vec())).unwrap();
+        fs::write(store.path_for(id), replacement).unwrap();
+        let error = match store.get(id) {
+            Ok(_) => panic!("corrupt object was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("integrity"));
     }
 }

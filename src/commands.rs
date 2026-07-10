@@ -2,11 +2,11 @@
 //! shape: load the view, auto-snapshot the working copy (no staging!), do the
 //! work, then record one operation so it can be undone.
 
-use crate::object::{ChangeId, ObjectId, Tree, TreeValue};
+use crate::object::{ChangeId, ObjectId, RepoPath, Tree, TreeValue};
 use crate::repo::{Operation, Repo, View};
 use crate::{diff, merge, revset};
 use anyhow::{Result, anyhow, bail};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 fn here() -> Result<Repo> {
     Repo::find(&std::env::current_dir()?)
@@ -48,7 +48,7 @@ fn autosnapshot(repo: &Repo, view: &mut View) -> Result<()> {
 /// tree), returning the new commit id.
 fn set_message(repo: &Repo, view: &mut View, message: &str) -> Result<()> {
     let wc = repo.store.get_commit(view.working_copy)?;
-    view.working_copy = repo.create_commit(wc.change_id, wc.parents, wc.tree, message)?;
+    view.working_copy = repo.rewrite_commit(&wc, wc.parents.clone(), wc.tree, message)?;
     Ok(())
 }
 
@@ -103,7 +103,7 @@ pub fn status() -> Result<()> {
         }
     }
 
-    let conflicts: Vec<&String> = wc_tree
+    let conflicts: Vec<&RepoPath> = wc_tree
         .entries
         .iter()
         .filter(|(_, v)| matches!(v, TreeValue::Conflict(_)))
@@ -160,7 +160,7 @@ pub fn describe(message: Option<String>) -> Result<()> {
     })?;
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
     set_message(&repo, &mut view, &message)?;
     repo.record(view, "describe")?;
     println!("Updated the working-copy description.");
@@ -170,6 +170,9 @@ pub fn describe(message: Option<String>) -> Result<()> {
 pub fn commit(message: Option<String>) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
+    // Snapshot and finalize as one operation. Undo therefore returns to the
+    // pre-commit state, while the committed snapshot remains recoverable by
+    // restoring the commit operation.
     repo.snapshot(&mut view)?;
     if let Some(message) = &message {
         set_message(&repo, &mut view, message)?;
@@ -200,7 +203,7 @@ pub fn commit(message: Option<String>) -> Result<()> {
 pub fn new(rev: Option<String>) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
 
     let base = match rev {
         Some(spec) => revset::resolve(&repo, &view, &spec)?,
@@ -223,7 +226,7 @@ pub fn new(rev: Option<String>) -> Result<()> {
 pub fn edit(rev: String) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
     let target = revset::resolve(&repo, &view, &rev)?;
     repo.switch_working_copy(&mut view, target)?;
     repo.record(view, "edit")?;
@@ -266,7 +269,11 @@ pub fn restore(paths: Vec<String>) -> Result<()> {
     }
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
+    let paths: Vec<RepoPath> = paths
+        .iter()
+        .map(|path| RepoPath::from_cli(path))
+        .collect::<Result<_>>()?;
 
     let wc = repo.store.get_commit(view.working_copy)?;
     let mut tree = repo.store.get_tree(wc.tree)?;
@@ -286,8 +293,7 @@ pub fn restore(paths: Vec<String>) -> Result<()> {
         }
     }
     let tree_id = repo.store.put_tree(&tree)?;
-    view.working_copy =
-        repo.create_commit(wc.change_id, wc.parents.clone(), tree_id, &wc.message)?;
+    view.working_copy = repo.rewrite_commit(&wc, wc.parents.clone(), tree_id, &wc.message)?;
 
     // Reflect the restored paths on disk.
     let old_tree = repo.store.get_tree(wc.tree)?;
@@ -302,7 +308,7 @@ pub fn restore(paths: Vec<String>) -> Result<()> {
 pub fn branch_create(name: String, rev: Option<String>) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
     let target = match rev {
         Some(spec) => revset::resolve(&repo, &view, &spec)?,
         None => view.working_copy,
@@ -319,7 +325,7 @@ pub fn branch_create(name: String, rev: Option<String>) -> Result<()> {
 pub fn branch_set(name: String, rev: String) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
     let target = revset::resolve(&repo, &view, &rev)?;
     view.bookmarks.insert(name.clone(), target);
     repo.record(view, "branch set")?;
@@ -330,6 +336,7 @@ pub fn branch_set(name: String, rev: String) -> Result<()> {
 pub fn branch_delete(name: String) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
+    autosnapshot(&repo, &mut view)?;
     if view.bookmarks.remove(&name).is_none() {
         bail!("no such bookmark '{name}'");
     }
@@ -340,7 +347,8 @@ pub fn branch_delete(name: String) -> Result<()> {
 
 pub fn branch_list() -> Result<()> {
     let repo = here()?;
-    let view = repo.view()?;
+    let mut view = repo.view()?;
+    autosnapshot(&repo, &mut view)?;
     if view.bookmarks.is_empty() {
         println!("(no bookmarks)");
         return Ok(());
@@ -362,15 +370,14 @@ pub fn branch_list() -> Result<()> {
 pub fn merge_cmd(rev: String) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
 
     let left = view.working_copy;
     let right = revset::resolve(&repo, &view, &rev)?;
     if left == right {
         bail!("cannot merge a commit with itself");
     }
-    let base = merge::common_ancestor(&repo.store, left, right)?;
-    let (merged_tree, nconf) = merge::merge_commits(&repo.store, base, left, right)?;
+    let (merged_tree, nconf) = merge::merge_with_best_bases(&repo.store, left, right)?;
     let tree_id = repo.store.put_tree(&merged_tree)?;
 
     let merge_commit = repo.create_commit(ChangeId::generate(), vec![left, right], tree_id, "")?;
@@ -401,10 +408,17 @@ pub fn merge_cmd(rev: String) -> Result<()> {
 pub fn rebase(rev: String, dest: String, subtree: bool) -> Result<()> {
     let repo = here()?;
     let mut view = repo.view()?;
-    repo.snapshot(&mut view)?;
+    autosnapshot(&repo, &mut view)?;
 
     let src = revset::resolve(&repo, &view, &rev)?;
     let dest_id = revset::resolve(&repo, &view, &dest)?;
+    let source_commit = repo.store.get_commit(src)?;
+    if source_commit.parents.is_empty() {
+        bail!("the root commit cannot be rebased");
+    }
+    if revset::is_ancestor(&repo, src, dest_id)? {
+        bail!("destination is a descendant of the revision being rebased");
+    }
 
     // Determine the set of commits to move.
     let commits = revset::reachable(&repo, &view)?;
@@ -414,24 +428,56 @@ pub fn rebase(rev: String, dest: String, subtree: bool) -> Result<()> {
             children.entry(*p).or_default().push(*id);
         }
     }
-    let set: Vec<ObjectId> = if subtree {
-        // src and all its descendants, in breadth-first (topological) order.
-        let mut order = Vec::new();
+    let selected: HashSet<ObjectId> = if subtree {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::from([src]);
         while let Some(id) = queue.pop_front() {
             if !seen.insert(id) {
                 continue;
             }
-            order.push(id);
             if let Some(cs) = children.get(&id) {
                 queue.extend(cs.iter().copied());
             }
         }
-        order
+        seen
     } else {
-        vec![src]
+        HashSet::from([src])
     };
+
+    // Kahn's algorithm ensures every selected parent is rewritten before a
+    // merge descendant, regardless of differing path lengths through the DAG.
+    let mut indegree: HashMap<ObjectId, usize> = HashMap::new();
+    for id in &selected {
+        let commit = repo.store.get_commit(*id)?;
+        indegree.insert(
+            *id,
+            commit
+                .parents
+                .iter()
+                .filter(|p| selected.contains(p))
+                .count(),
+        );
+    }
+    let mut ready: BTreeSet<ObjectId> = indegree
+        .iter()
+        .filter_map(|(id, degree)| (*degree == 0).then_some(*id))
+        .collect();
+    let mut set = Vec::with_capacity(selected.len());
+    while let Some(id) = ready.pop_first() {
+        set.push(id);
+        if let Some(descendants) = children.get(&id) {
+            for child in descendants.iter().filter(|child| selected.contains(child)) {
+                let degree = indegree.get_mut(child).unwrap();
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert(*child);
+                }
+            }
+        }
+    }
+    if set.len() != selected.len() {
+        bail!("commit graph contains a cycle");
+    }
     let mut mapping: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut total_conflicts = 0;
     for old in &set {
@@ -439,7 +485,9 @@ pub fn rebase(rev: String, dest: String, subtree: bool) -> Result<()> {
         // New parents: the root (`src`) is reparented onto dest; descendants
         // follow their rebased parents and keep any out-of-set parents.
         let new_parents: Vec<ObjectId> = if *old == src {
-            vec![dest_id]
+            std::iter::once(dest_id)
+                .chain(commit.parents.iter().skip(1).copied())
+                .collect()
         } else {
             commit
                 .parents
@@ -454,7 +502,7 @@ pub fn rebase(rev: String, dest: String, subtree: bool) -> Result<()> {
         let (tree, nconf) = merge::merge_commits(&repo.store, old_parent, new_parent, *old)?;
         total_conflicts += nconf;
         let tree_id = repo.store.put_tree(&tree)?;
-        let new_id = repo.create_commit(commit.change_id, new_parents, tree_id, &commit.message)?;
+        let new_id = repo.rewrite_commit(&commit, new_parents, tree_id, &commit.message)?;
         mapping.insert(*old, new_id);
     }
 
@@ -495,7 +543,7 @@ pub fn resolve(path: Option<String>, ours: bool, theirs: bool) -> Result<()> {
 
     let wc = repo.store.get_commit(view.working_copy)?;
     let tree = repo.store.get_tree(wc.tree)?;
-    let conflicted: Vec<String> = tree
+    let conflicted: Vec<RepoPath> = tree
         .entries
         .iter()
         .filter(|(_, v)| matches!(v, TreeValue::Conflict(_)))
@@ -509,7 +557,8 @@ pub fn resolve(path: Option<String>, ours: bool, theirs: bool) -> Result<()> {
 
     // Pick a side automatically.
     if ours || theirs {
-        let path = path.ok_or_else(|| anyhow!("--ours/--theirs needs a specific path"))?;
+        let path_text = path.ok_or_else(|| anyhow!("--ours/--theirs needs a specific path"))?;
+        let path = RepoPath::from_cli(&path_text)?;
         let TreeValue::Conflict(cid) = tree
             .entries
             .get(&path)
@@ -523,22 +572,15 @@ pub fn resolve(path: Option<String>, ours: bool, theirs: bool) -> Result<()> {
 
         let mut new_tree = tree.clone();
         match chosen {
-            Some(blob) => {
-                new_tree.entries.insert(
-                    path.clone(),
-                    TreeValue::File {
-                        id: blob,
-                        executable: false,
-                    },
-                );
+            Some(value) => {
+                new_tree.entries.insert(path.clone(), value.into_tree());
             }
             None => {
                 new_tree.entries.remove(&path);
             }
         }
         let tree_id = repo.store.put_tree(&new_tree)?;
-        view.working_copy =
-            repo.create_commit(wc.change_id, wc.parents.clone(), tree_id, &wc.message)?;
+        view.working_copy = repo.rewrite_commit(&wc, wc.parents.clone(), tree_id, &wc.message)?;
         repo.checkout(&tree, &new_tree)?;
         repo.record(view, "resolve")?;
         println!(
@@ -564,6 +606,8 @@ pub fn resolve(path: Option<String>, ours: bool, theirs: bool) -> Result<()> {
 
 pub fn undo() -> Result<()> {
     let repo = here()?;
+    let mut current = repo.view()?;
+    autosnapshot(&repo, &mut current)?;
     let head_id = repo.op_head()?;
     let head = repo.get_operation(head_id)?;
     let parent_id = head
@@ -593,21 +637,29 @@ pub fn op_log() -> Result<()> {
 
 pub fn op_restore(spec: String) -> Result<()> {
     let repo = here()?;
+    let mut current = repo.view()?;
+    autosnapshot(&repo, &mut current)?;
     let head_id = repo.op_head()?;
 
     // Find the target operation by id prefix, walking the chain.
     let lower = spec.to_lowercase();
+    if lower.is_empty() || !lower.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("operation id must be a hexadecimal prefix");
+    }
     let mut id = Some(head_id);
-    let mut target: Option<(ObjectId, Operation)> = None;
+    let mut matches: Vec<(ObjectId, Operation)> = Vec::new();
     while let Some(cur) = id {
         let op = repo.get_operation(cur)?;
         if cur.to_hex().starts_with(&lower) {
-            target = Some((cur, op.clone()));
-            break;
+            matches.push((cur, op.clone()));
         }
         id = op.parent;
     }
-    let (target_id, target_op) = target.ok_or_else(|| anyhow!("no operation matches '{spec}'"))?;
+    let (target_id, target_op) = match matches.len() {
+        0 => bail!("no operation matches '{spec}'"),
+        1 => matches.pop().unwrap(),
+        count => bail!("operation '{spec}' is ambiguous ({count} matches)"),
+    };
 
     let current_view = repo.get_operation(head_id)?.view;
     switch_to_view(&repo, &current_view, &target_op.view)?;

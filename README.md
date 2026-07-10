@@ -19,7 +19,7 @@ is undoable, and conflicts are real objects you can carry around.
 
 ```sh
 cargo build --release   # binary at target/release/nova
-cargo test              # 14 unit + integration tests
+cargo test              # unit and end-to-end correctness tests
 ```
 
 ## End-to-end walkthrough
@@ -86,13 +86,23 @@ name, or a unique change-id / commit-id hex prefix.
   conflicts, all content-addressed with **BLAKE3**. Trees are flat rather than
   nested to keep snapshot/diff/merge simple.
 - **Store** (`src/store.rs`) — objects serialized with `postcard` under
-  `.nova/store/objects/<hash>`; identical content is stored once.
+  `.nova/store/objects/<hash>`; identical content is stored once. Reads verify
+  hashes, and writes use durable atomic replacement.
 - **Repo & view** (`src/repo.rs`) — the `View` (working-copy pointer + bookmarks)
   is the only mutable state. `snapshot()` folds the working directory into `@`
-  (the no-staging mechanism); the operation log records every `View`.
+  (the no-staging mechanism); the operation log records every `View`. Commands
+  hold an OS repository lock, and dirty snapshots are recorded before switching
+  or restoring state.
 - **Merge** (`src/merge.rs`) — common-ancestor search plus a per-path 3-way merge
   (via `diffy`). Failed auto-merges become structured `Conflict` objects, rendered
   to diff3 markers only on checkout.
+- **Working copy** — paths retain their platform bytes, symlinks and executable
+  modes are versioned, unsafe paths are rejected, and checkout refuses to
+  overwrite untracked files.
+
+Repositories contain `.nova/format`. This version intentionally does not open
+pre-format prototype repositories because their serialized tree schema lacks
+the path, symlink, and conflict metadata required for safe checkout.
 
 ## Prototype limitations (deliberately out of scope)
 

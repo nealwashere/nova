@@ -5,15 +5,8 @@
 //!   * Stable change ids + a full operation log, so `undo` always works.
 //!   * First-class conflicts: merges never abort; conflicts live in commits.
 
-mod commands;
-mod diff;
-mod merge;
-mod object;
-mod repo;
-mod revset;
-mod store;
-
 use clap::{Parser, Subcommand};
+use nova::commands;
 
 #[derive(Parser)]
 #[command(name = "nova", version, about = "A better-than-git version control system", long_about = None)]

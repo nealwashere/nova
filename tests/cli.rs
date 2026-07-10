@@ -6,6 +6,7 @@ use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use std::fs;
 use std::path::Path;
+use std::process::Stdio;
 use tempfile::TempDir;
 
 /// A `nova` invocation rooted in `dir`, with a deterministic author/timestamp
@@ -195,4 +196,282 @@ fn rebase_preserves_change_id_and_replays_content() {
         .success()
         .stdout(contains("Rebased"));
     assert_eq!(read(p, "g.txt"), "a\nb\nZ\n");
+}
+
+#[test]
+fn dirty_state_survives_switch_and_undo() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "f", "base\n");
+    nova(p).args(["commit", "-m", "base"]).assert().success();
+    write(p, "f", "dirty\n");
+    nova(p).args(["new", "root"]).assert().success();
+    assert!(!p.join("f").exists());
+    nova(p).arg("undo").assert().success();
+    assert_eq!(read(p, "f"), "dirty\n");
+}
+
+#[test]
+fn dirty_state_before_undo_is_recoverable() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "f", "committed\n");
+    nova(p).args(["commit", "-m", "base"]).assert().success();
+    write(p, "f", "dirty\n");
+    nova(p).arg("undo").assert().success();
+    assert_eq!(read(p, "f"), "committed\n");
+
+    let output = nova(p).args(["op", "log"]).output().unwrap();
+    let log = String::from_utf8(output.stdout).unwrap();
+    let snapshot = log
+        .lines()
+        .find(|line| line.split_whitespace().nth(2) == Some("snapshot"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap();
+    nova(p).args(["op", "restore", snapshot]).assert().success();
+    assert_eq!(read(p, "f"), "dirty\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_does_not_follow_working_copy_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let d = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "f", "one\n");
+    nova(p).args(["commit", "-m", "one"]).assert().success();
+    write(p, "f", "two\n");
+    nova(p).args(["commit", "-m", "two"]).assert().success();
+    write(outside.path(), "victim", "outside\n");
+    fs::remove_file(p.join("f")).unwrap();
+    symlink(outside.path().join("victim"), p.join("f")).unwrap();
+
+    nova(p).arg("undo").assert().success();
+    assert_eq!(read(outside.path(), "victim"), "outside\n");
+    assert!(
+        !fs::symlink_metadata(p.join("f"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_untracked_symlink_parent() {
+    use std::os::unix::fs::symlink;
+
+    let d = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    fs::create_dir(p.join("dir")).unwrap();
+    write(&p.join("dir"), "file", "tracked\n");
+    nova(p).args(["commit", "-m", "nested"]).assert().success();
+    nova(p)
+        .args(["branch", "create", "nested", "@-"])
+        .assert()
+        .success();
+    nova(p).args(["new", "root"]).assert().success();
+    write(p, ".novaignore", "dir\n");
+    write(outside.path(), "victim", "outside\n");
+    symlink(outside.path(), p.join("dir")).unwrap();
+
+    nova(p)
+        .args(["new", "nested"])
+        .assert()
+        .failure()
+        .stderr(contains("untracked parent"));
+    assert!(
+        fs::symlink_metadata(p.join("dir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(read(outside.path(), "victim"), "outside\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_symlink_and_non_utf8_paths_roundtrip() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "run", "#!/bin/sh\n");
+    let mut permissions = fs::metadata(p.join("run")).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(p.join("run"), permissions).unwrap();
+    symlink("run", p.join("link")).unwrap();
+    let odd = OsString::from_vec(b"odd-\xff".to_vec());
+    fs::write(p.join(&odd), b"odd\n").unwrap();
+    nova(p)
+        .args(["commit", "-m", "special files"])
+        .assert()
+        .success();
+    nova(p)
+        .args(["branch", "create", "saved", "@-"])
+        .assert()
+        .success();
+    nova(p).args(["new", "root"]).assert().success();
+    nova(p).args(["new", "saved"]).assert().success();
+
+    assert_ne!(
+        fs::metadata(p.join("run")).unwrap().permissions().mode() & 0o111,
+        0
+    );
+    assert_eq!(fs::read_link(p.join("link")).unwrap(), Path::new("run"));
+    assert_eq!(fs::read(p.join(odd)).unwrap(), b"odd\n");
+}
+
+#[test]
+fn checkout_handles_file_directory_transitions() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "a", "flat\n");
+    nova(p).args(["commit", "-m", "flat"]).assert().success();
+    nova(p)
+        .args(["branch", "create", "flat", "@-"])
+        .assert()
+        .success();
+    nova(p).args(["new", "root"]).assert().success();
+    fs::create_dir(p.join("a")).unwrap();
+    write(&p.join("a"), "b", "nested\n");
+    nova(p).args(["commit", "-m", "nested"]).assert().success();
+    nova(p)
+        .args(["branch", "create", "nested", "@-"])
+        .assert()
+        .success();
+
+    nova(p).args(["new", "flat"]).assert().success();
+    assert_eq!(read(p, "a"), "flat\n");
+    nova(p).args(["new", "nested"]).assert().success();
+    assert_eq!(read(&p.join("a"), "b"), "nested\n");
+}
+
+#[test]
+fn ignored_tracked_files_remain_tracked_and_untracked_collisions_are_refused() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "tracked", "one\n");
+    nova(p).args(["commit", "-m", "tracked"]).assert().success();
+    nova(p)
+        .args(["branch", "create", "has-file", "@-"])
+        .assert()
+        .success();
+    write(p, ".novaignore", "tracked\n");
+    write(p, "tracked", "two\n");
+    nova(p)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("M tracked"));
+
+    nova(p).args(["new", "root"]).assert().success();
+    write(p, ".novaignore", "tracked\n");
+    write(p, "tracked", "untracked\n");
+    nova(p)
+        .args(["new", "has-file"])
+        .assert()
+        .failure()
+        .stderr(contains("untracked"));
+    assert_eq!(read(p, "tracked"), "untracked\n");
+}
+
+#[test]
+fn rebase_rejects_descendant_destination() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "f", "one\n");
+    nova(p).args(["commit", "-m", "one"]).assert().success();
+    nova(p)
+        .args(["branch", "create", "one", "@-"])
+        .assert()
+        .success();
+    write(p, "f", "two\n");
+    nova(p).args(["commit", "-m", "two"]).assert().success();
+    nova(p)
+        .args(["rebase", "-r", "one", "-d", "@-"])
+        .assert()
+        .failure()
+        .stderr(contains("descendant"));
+}
+
+#[test]
+fn concurrent_commands_are_serialized() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    write(p, "f", "content\n");
+
+    let mut children = Vec::new();
+    for _ in 0..8 {
+        children.push(
+            std::process::Command::new(env!("CARGO_BIN_EXE_nova"))
+                .arg("status")
+                .current_dir(p)
+                .env("NOVA_AUTHOR", "tester")
+                .env("NOVA_TIMESTAMP", "1000000000")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    nova(p)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("A f"));
+}
+
+#[test]
+fn ambiguous_operation_prefix_is_rejected() {
+    use std::collections::HashMap;
+
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    for index in 0..20 {
+        nova(p)
+            .args(["describe", "-m", &format!("message {index}")])
+            .assert()
+            .success();
+    }
+    let output = nova(p).args(["op", "log"]).output().unwrap();
+    let log = String::from_utf8(output.stdout).unwrap();
+    let mut counts = HashMap::new();
+    for line in log.lines() {
+        let mut fields = line.split_whitespace();
+        if matches!(fields.next(), Some("@" | "o"))
+            && let Some(id) = fields.next()
+        {
+            *counts.entry(&id[..1]).or_insert(0) += 1;
+        }
+    }
+    let prefix = counts.into_iter().find(|(_, count)| *count > 1).unwrap().0;
+    nova(p)
+        .args(["op", "restore", prefix])
+        .assert()
+        .failure()
+        .stderr(contains("ambiguous"));
 }

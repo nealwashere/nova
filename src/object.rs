@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A BLAKE3 content hash identifying any stored object.
@@ -93,6 +94,13 @@ impl ChangeId {
         ChangeId(id)
     }
 
+    pub(crate) fn from_content(bytes: &[u8]) -> Self {
+        let hash = blake3::hash(bytes);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&hash.as_bytes()[..16]);
+        Self(id)
+    }
+
     pub fn to_hex(self) -> String {
         let mut s = String::with_capacity(32);
         for b in self.0 {
@@ -117,6 +125,8 @@ impl fmt::Display for ChangeId {
 pub enum TreeValue {
     /// A normal file: a blob plus an executable bit.
     File { id: ObjectId, executable: bool },
+    /// A symbolic link. The target is stored as raw platform path bytes.
+    Symlink { target: Vec<u8> },
     /// An unresolved conflict at this path, stored *structurally* (the three
     /// sides), not as text with markers. Markers are produced only on checkout.
     Conflict(ObjectId),
@@ -125,16 +135,121 @@ pub enum TreeValue {
 /// A flat snapshot of the working copy: path -> value.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tree {
-    pub entries: BTreeMap<String, TreeValue>,
+    pub entries: BTreeMap<RepoPath, TreeValue>,
+}
+
+/// A validated repository-relative path, preserving non-UTF-8 names on Unix.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RepoPath(Vec<u8>);
+
+impl RepoPath {
+    pub fn from_relative_path(path: &Path) -> anyhow::Result<Self> {
+        if path.as_os_str().is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            anyhow::bail!("unsafe repository path {}", path.display());
+        }
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8"))?
+            .as_bytes()
+            .to_vec();
+        Ok(Self(bytes))
+    }
+
+    pub fn from_cli(path: &str) -> anyhow::Result<Self> {
+        Self::from_relative_path(Path::new(path))
+    }
+
+    pub fn to_path_buf(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(OsString::from_vec(self.0.clone()))
+        }
+        #[cfg(not(unix))]
+        {
+            PathBuf::from(String::from_utf8_lossy(&self.0).into_owned())
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let path = self.to_path_buf();
+        if path.as_os_str().is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            anyhow::bail!("unsafe repository path {}", path.display());
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for RepoPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_path_buf().display())
+    }
+}
+
+impl fmt::Debug for RepoPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RepoPath({:?})", self.to_path_buf())
+    }
+}
+
+impl From<&str> for RepoPath {
+    fn from(value: &str) -> Self {
+        Self::from_cli(value).expect("literal repository path must be safe")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictValue {
+    File { id: ObjectId, executable: bool },
+    Symlink { target: Vec<u8> },
+}
+
+impl ConflictValue {
+    pub fn from_tree(value: &TreeValue) -> Option<Self> {
+        match value {
+            TreeValue::File { id, executable } => Some(Self::File {
+                id: *id,
+                executable: *executable,
+            }),
+            TreeValue::Symlink { target } => Some(Self::Symlink {
+                target: target.clone(),
+            }),
+            TreeValue::Conflict(_) => None,
+        }
+    }
+
+    pub fn into_tree(self) -> TreeValue {
+        match self {
+            Self::File { id, executable } => TreeValue::File { id, executable },
+            Self::Symlink { target } => TreeValue::Symlink { target },
+        }
+    }
 }
 
 /// A first-class conflict: the common ancestor and the two sides of a failed
 /// auto-merge for a single path. `None` means the file was absent on that side.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conflict {
-    pub base: Option<ObjectId>,
-    pub left: Option<ObjectId>,
-    pub right: Option<ObjectId>,
+    pub base: Option<ConflictValue>,
+    pub left: Option<ConflictValue>,
+    pub right: Option<ConflictValue>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,5 +310,12 @@ mod tests {
         let b = ChangeId::generate();
         assert_ne!(a, b);
         assert_eq!(a.short().len(), 8);
+    }
+
+    #[test]
+    fn deserialized_paths_are_revalidated_before_use() {
+        let bytes = postcard::to_stdvec(&b"../outside".to_vec()).unwrap();
+        let path: RepoPath = postcard::from_bytes(&bytes).unwrap();
+        assert!(path.validate().is_err());
     }
 }

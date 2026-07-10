@@ -1,14 +1,14 @@
 //! Human-facing diffs between two trees, for `status` and `diff`.
 
 use crate::merge;
-use crate::object::{Tree, TreeValue};
+use crate::object::{RepoPath, Tree, TreeValue};
 use crate::store::Store;
 use anyhow::Result;
 use similar::TextDiff;
 use std::collections::BTreeSet;
 
 /// `A`dded, `D`eleted, `M`odified, or `C`onflicted.
-pub fn changed_paths(from: &Tree, to: &Tree) -> Vec<(char, String)> {
+pub fn changed_paths(from: &Tree, to: &Tree) -> Vec<(char, RepoPath)> {
     let mut paths = BTreeSet::new();
     paths.extend(from.entries.keys().cloned());
     paths.extend(to.entries.keys().cloned());
@@ -75,6 +75,7 @@ fn text_of(store: &Store, value: Option<&TreeValue>) -> Result<Option<String>> {
             let bytes = store.get_blob(*id)?;
             Ok(String::from_utf8(bytes).ok())
         }
+        Some(TreeValue::Symlink { target }) => Ok(String::from_utf8(target.clone()).ok()),
         Some(TreeValue::Conflict(cid)) => {
             let conflict = store.get_conflict(*cid)?;
             let bytes = merge::render_conflict(store, &conflict)?;
