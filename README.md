@@ -55,6 +55,20 @@ nova undo                       # reverse the last operation
 nova op restore <op-id>         # jump to any past repository state
 ```
 
+## Commit-always mode
+
+```sh
+nova commit-always true
+```
+
+With the mode on, any command that snapshots new content finalizes `@` into its
+own immutable commit and starts a fresh empty change on top, instead of amending
+`@` in place. A change with no description is still amended, so the flow is:
+describe the change once with `nova describe -m "..."`, and from then on each
+snapshot that adds content lands as a separate commit. `nova commit-always false`
+returns to amend-in-place, and either toggle is undoable like any other
+operation.
+
 ## Command reference
 
 | Command | Description |
@@ -64,6 +78,7 @@ nova op restore <op-id>         # jump to any past repository state
 | `log` | The commit graph; `@` is the working copy. |
 | `describe -m <msg>` | Set the working-copy commit's message. |
 | `commit -m <msg>` | Finalize `@` and start a fresh empty change on top. |
+| `commit-always <true\|false>` | Toggle commit-always mode (see below). |
 | `new [rev]` | Start a new change on top of a revision (default `@`). |
 | `edit <rev>` | Make an existing commit the working copy (edits amend it). |
 | `diff [rev]` | Changes introduced by a revision (default `@`). |

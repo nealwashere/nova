@@ -117,6 +117,115 @@ fn conflicting_merge_is_recorded_not_blocking() {
     assert!(!read(p, "f.txt").contains("<<<<<<<"));
 }
 
+fn stdout_of(dir: &Path, args: &[&str]) -> String {
+    let out = nova(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "nova {args:?} failed");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+#[test]
+fn commit_always_can_be_enabled() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+
+    nova(p)
+        .args(["commit-always", "true"])
+        .assert()
+        .success()
+        .stdout(contains("Commit-always mode is on"));
+    assert!(stdout_of(p, &["op", "log"]).contains("enable commit-always"));
+}
+
+#[test]
+fn commit_always_finalizes_described_snapshots() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    nova(p).args(["commit-always", "true"]).assert().success();
+
+    // An undescribed change keeps being amended in place.
+    write(p, "a.txt", "1\n");
+    nova(p).arg("status").assert().success();
+    write(p, "a.txt", "2\n");
+    nova(p).arg("status").assert().success();
+    assert_eq!(count(&stdout_of(p, &["log"]), "(no description set)"), 1);
+
+    // Once described, the next snapshot finalizes the change and forks a
+    // fresh empty working copy on top of it.
+    nova(p).args(["describe", "-m", "first"]).assert().success();
+    write(p, "b.txt", "b\n");
+    nova(p)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("The working copy is clean."));
+    assert!(stdout_of(p, &["op", "log"]).contains("auto-commit"));
+
+    // And again for a second change, giving two immutable commits.
+    nova(p)
+        .args(["describe", "-m", "second"])
+        .assert()
+        .success();
+    write(p, "c.txt", "c\n");
+    nova(p).arg("status").assert().success();
+
+    let log = stdout_of(p, &["log"]);
+    assert_eq!(count(&log, "first"), 1);
+    assert_eq!(count(&log, "second"), 1);
+    // Both descriptions are history; the working copy is a new empty change.
+    assert_eq!(count(&log, "(no description set)"), 1);
+}
+
+#[test]
+fn commit_always_disabled_amends_in_place() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    nova(p).args(["commit-always", "true"]).assert().success();
+    nova(p).args(["commit-always", "false"]).assert().success();
+
+    write(p, "a.txt", "1\n");
+    nova(p).args(["describe", "-m", "only"]).assert().success();
+    write(p, "b.txt", "b\n");
+    nova(p)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(contains("A b.txt"));
+
+    let log = stdout_of(p, &["log"]);
+    assert_eq!(count(&log, "only"), 1);
+    assert_eq!(count(&log, "(no description set)"), 0);
+}
+
+#[test]
+fn toggling_commit_always_is_undoable() {
+    let d = TempDir::new().unwrap();
+    let p = d.path();
+    nova(p).arg("init").assert().success();
+    nova(p).args(["commit-always", "true"]).assert().success();
+
+    nova(p)
+        .arg("undo")
+        .assert()
+        .success()
+        .stdout(contains("enable commit-always"));
+
+    // With the toggle undone we are back to amending the working copy.
+    write(p, "a.txt", "1\n");
+    nova(p).args(["describe", "-m", "kept"]).assert().success();
+    write(p, "b.txt", "b\n");
+    nova(p).arg("status").assert().success();
+    let log = stdout_of(p, &["log"]);
+    assert_eq!(count(&log, "kept"), 1);
+    assert_eq!(count(&log, "(no description set)"), 0);
+}
+
 #[test]
 fn undo_reverts_the_last_operation() {
     let d = TempDir::new().unwrap();

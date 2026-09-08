@@ -37,8 +37,17 @@ fn bookmarks_by_commit(view: &View) -> HashMap<ObjectId, Vec<String>> {
 
 /// Snapshot the working copy, recording an operation only if it changed. Used
 /// by read-only commands so what they print reflects the files on disk.
+///
+/// In commit-always mode a snapshot that produced new content is finalized
+/// right away into its own immutable commit, with a fresh empty change started
+/// on top; both steps are recorded as a single "auto-commit" operation.
 fn autosnapshot(repo: &Repo, view: &mut View) -> Result<()> {
-    if repo.snapshot(view)? {
+    if !repo.snapshot(view)? {
+        return Ok(());
+    }
+    if view.commit_always && repo.finalize_and_fork(view)?.is_some() {
+        repo.record(view.clone(), "auto-commit")?;
+    } else {
         repo.record(view.clone(), "snapshot working copy")?;
     }
     Ok(())
@@ -179,24 +188,41 @@ pub fn commit(message: Option<String>) -> Result<()> {
     }
 
     let finalized = repo.store.get_commit(view.working_copy)?;
-    if finalized.message.trim().is_empty() {
-        bail!("refusing to commit without a description; pass -m \"...\"");
-    }
     // Start a fresh, empty change on top of the just-finalized commit.
-    let new_wc = repo.create_commit(
-        ChangeId::generate(),
-        vec![view.working_copy],
-        finalized.tree,
-        "",
-    )?;
-    let finalized_id = view.working_copy;
-    view.working_copy = new_wc;
+    let Some(finalized_id) = repo.finalize_and_fork(&mut view)? else {
+        bail!("refusing to commit without a description; pass -m \"...\"");
+    };
     repo.record(view, "commit")?;
     println!(
         "Committed {} ({})",
         finalized.change_id.short(),
         finalized_id.short()
     );
+    Ok(())
+}
+
+/// Turn commit-always mode on or off. Recorded as an operation so the toggle
+/// itself is undoable.
+pub fn set_commit_always(enabled: bool) -> Result<()> {
+    let repo = here()?;
+    let mut view = repo.view()?;
+    autosnapshot(&repo, &mut view)?;
+    view.commit_always = enabled;
+    repo.record(
+        view,
+        if enabled {
+            "enable commit-always"
+        } else {
+            "disable commit-always"
+        },
+    )?;
+    if enabled {
+        println!(
+            "Commit-always mode is on: described snapshots are finalized into their own commits."
+        );
+    } else {
+        println!("Commit-always mode is off: snapshots amend the working-copy change in place.");
+    }
     Ok(())
 }
 

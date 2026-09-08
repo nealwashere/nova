@@ -10,6 +10,13 @@
 //!    holding a full snapshot of the [`View`] (the working-copy pointer plus
 //!    bookmarks). Because views are cheap and immutable, `undo` and
 //!    `op restore` can jump to any past state — nothing is ever lost.
+//!
+//! 3. **Commit-always mode.** When [`View::commit_always`] is set, a snapshot
+//!    that produces new content is immediately finalized by
+//!    [`Repo::finalize_and_fork`]: the working-copy commit becomes immutable
+//!    history and a fresh empty change is started on top of it. Changes with
+//!    an empty description keep being amended in place, so a working copy only
+//!    starts being finalized once it has been described.
 
 use crate::merge;
 use crate::object::{ChangeId, Commit, ObjectId, RepoPath, Tree, TreeValue};
@@ -32,6 +39,10 @@ pub struct View {
     pub working_copy: ObjectId,
     /// Named bookmarks (branches) -> commit id.
     pub bookmarks: BTreeMap<String, ObjectId>,
+    /// Finalize every described snapshot into its own immutable commit
+    /// instead of amending the working-copy change in place.
+    #[serde(default)]
+    pub commit_always: bool,
 }
 
 /// One entry in the operation log: a named, timestamped snapshot of the view,
@@ -141,6 +152,7 @@ impl Repo {
         let view = View {
             working_copy: wc_id,
             bookmarks: BTreeMap::new(),
+            commit_always: false,
         };
         repo.write_operation(&Operation {
             parent: None,
@@ -280,6 +292,21 @@ impl Repo {
         };
         view.working_copy = self.store.put_commit(&commit)?;
         Ok(true)
+    }
+
+    /// Finalize the working-copy commit and start a fresh empty change on top
+    /// of it, returning the finalized commit id. Working copies without a
+    /// description are left alone (returning `None`) so they keep being
+    /// amended until the user runs `nova describe`.
+    pub fn finalize_and_fork(&self, view: &mut View) -> Result<Option<ObjectId>> {
+        let finalized = self.store.get_commit(view.working_copy)?;
+        if finalized.message.trim().is_empty() {
+            return Ok(None);
+        }
+        let finalized_id = view.working_copy;
+        view.working_copy =
+            self.create_commit(ChangeId::generate(), vec![finalized_id], finalized.tree, "")?;
+        Ok(Some(finalized_id))
     }
 
     /// Scan files on disk into a flat tree, honoring `.gitignore`/`.novaignore`
